@@ -15,6 +15,7 @@ import java.io.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
+    private static final PreviewSessions sessions = new PreviewSessions();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean destroyed;
@@ -44,7 +45,9 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        folder = new File(getCacheDir(),"session-"+System.nanoTime()); folder.mkdirs();
+        File cacheDir = getCacheDir();
+        sessions.clearLeftoversOnce(cacheDir);
+        folder = new File(cacheDir,"session-"+System.nanoTime()); folder.mkdirs();
         raw=new File(folder,"input.bin"); wav=new File(folder,"audio.wav");
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setFitsSystemWindows(true);
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(22),dp(16),dp(22),dp(24)); scroll.addView(box);
@@ -165,6 +168,6 @@ public final class MainActivity extends Activity {
     @Override protected void onPause(){super.onPause();if(prepared&&player.isPlaying()){player.pause();play.setText("Play");}}
     @Override protected void onDestroy(){
         destroyed=true;ui.removeCallbacksAndMessages(null);release();
-        worker.execute(()->{raw.delete();wav.delete();folder.delete();});worker.shutdown();super.onDestroy();
+        worker.execute(()->PreviewSessions.remove(folder));worker.shutdown();super.onDestroy();
     }
 }
