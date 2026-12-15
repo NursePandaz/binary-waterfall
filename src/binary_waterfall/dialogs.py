@@ -694,7 +694,7 @@ class ExportVideo(QDialog):
         self.recovery_entry = QCheckBox(
             "Include original file for recovery (MKV only)"
         )
-        self.recovery_entry.setChecked(True)
+        self.recovery_entry.setChecked(False)
         self.recovery_entry.setToolTip(
             "A reversible MKV contains the complete original file. "
             "Anyone with the video can recover its contents."

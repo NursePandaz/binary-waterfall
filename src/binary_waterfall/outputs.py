@@ -203,10 +203,10 @@ class Player:
         media = QMediaContent(url)
         self.audio.setMedia(media)
 
-    def open_file(self, filename):
+    def open_file(self, filename, progress=None):
         self.close_file()
 
-        self.bw.change_filename(filename)
+        self.bw.change_filename(filename, progress)
 
         self.set_audio_file(self.bw.audio_filename)
 
@@ -251,17 +251,20 @@ class Player:
                            sample_bytes,
                            sample_rate,
                            volume,
-                           byte_order="little"
+                           byte_order="little",
+                           progress=None
                            ):
+        self.audio.stop()
+        self.set_audio_file(None)
         self.bw.set_audio_settings(
             num_channels=num_channels,
             sample_bytes=sample_bytes,
             sample_rate=sample_rate,
             volume=volume,
-            byte_order=byte_order
+            byte_order=byte_order,
+            progress=progress
         )
         # Re-open newly computed file
-        self.set_audio_file(None)
         self.set_audio_file(self.bw.audio_filename)
 
 
@@ -277,7 +280,8 @@ class Renderer:
                      ms,
                      filename,
                      size=None,
-                     keep_aspect=False
+                     keep_aspect=False,
+                     exclusive=False
                      ):
         helpers.make_file_path(filename)
 
@@ -309,7 +313,13 @@ class Renderer:
 
         final = resized.convert("RGB")
 
-        final.save(filename)
+        if exclusive:
+            # Exclusive creation also refuses symbolic links, including dangling links.
+            with open(filename, "xb") as target:
+                extension = os.path.splitext(filename)[1].lower()
+                final.save(target, format=Image.registered_extensions()[extension])
+        else:
+            final.save(filename)
 
     def export_audio(self, filename):
         filename_main, filename_ext = os.path.splitext(filename)
@@ -341,7 +351,7 @@ class Renderer:
                         image_format=None,
                         progress_dialog=None
                         ):
-        helpers.make_file_path(directory)
+        os.makedirs(directory, exist_ok=True)
 
         frame_count = self.get_frame_count(fps)
 
@@ -365,7 +375,8 @@ class Renderer:
                 ms=frame_ms,
                 filename=frame_filename,
                 size=size,
-                keep_aspect=keep_aspect
+                keep_aspect=keep_aspect,
+                exclusive=True
             )
 
         if progress_dialog is not None:

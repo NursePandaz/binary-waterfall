@@ -3,8 +3,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +58,39 @@ class ReversibleRoundTripTests(unittest.TestCase):
                 self.assertEqual(
                     source.read_bytes(), restored.read_bytes()
                 )
+
+    def test_recovery_cancellation_and_free_space_preserve_destination(self):
+        source = self.folder / "original.bin"
+        video = self.folder / "recovery.mkv"
+        destination = self.folder / "existing.bin"
+        source.write_bytes(b"original")
+        destination.write_bytes(b"existing")
+        reversible_video.encode(source, video)
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(InterruptedError):
+            reversible_video.decode(video, destination, overwrite=True, cancel_requested=cancel)
+        with patch.object(reversible_video.shutil, "disk_usage") as usage:
+            usage.return_value.free = reversible_video.FREE_SPACE_RESERVE
+            with self.assertRaisesRegex(ValueError, "free space"):
+                reversible_video.decode(video, destination, overwrite=True)
+        self.assertEqual(destination.read_bytes(), b"existing")
+        self.assertFalse(list(self.folder.glob(".bw-recovery-*")))
+
+    def test_extra_recovery_frames_are_rejected(self):
+        source = self.folder / "original.bin"
+        video = self.folder / "recovery.mkv"
+        repeated = self.folder / "repeated.mkv"
+        destination = self.folder / "output.bin"
+        source.write_bytes(b"payload")
+        reversible_video.encode(source, video)
+        subprocess.run(reversible_video.ffmpeg_command(
+            "-stream_loop", "1", "-i", str(video), "-c", "copy", str(repeated)
+        ), check=True)
+        with self.assertRaisesRegex(ValueError, "excess recovery frames"):
+            reversible_video.decode(repeated, destination)
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(self.folder.glob(".bw-recovery-*")))
 
     def test_no_implicit_overwrite(self):
         source = self.folder / "input.bin"

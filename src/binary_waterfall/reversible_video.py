@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -15,6 +16,7 @@ WIDTH = HEIGHT = 256
 FRAME_SIZE = WIDTH * HEIGHT * 3
 HEADER_SIZE = 64
 CHUNK_SIZE = 1024 * 1024
+FREE_SPACE_RESERVE = 64 * CHUNK_SIZE
 
 
 def file_hash(path):
@@ -158,6 +160,7 @@ def find_recovery_stream(source):
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
 
     streams = json.loads(result.stdout).get("streams", [])
@@ -184,7 +187,7 @@ def find_recovery_stream(source):
     return candidates[0]
 
 
-def decode(source, destination, overwrite=False):
+def decode(source, destination, overwrite=False, cancel_requested=None):
     source = Path(source).resolve()
     destination = Path(destination).resolve()
 
@@ -198,9 +201,13 @@ def decode(source, destination, overwrite=False):
 
     stream_index = find_recovery_stream(source)
 
+    if cancel_requested is not None and cancel_requested.is_set():
+        raise InterruptedError("Recovery cancelled")
+
     command = ffmpeg_command(
         "-i", str(source),
         "-map", f"0:{stream_index}",
+        "-vsync", "0",
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
         "pipe:1"
@@ -216,10 +223,25 @@ def decode(source, destination, overwrite=False):
 
     def drain_errors():
         for chunk in iter(lambda: proc.stderr.read(4096), b""):
-            errors.extend(chunk)
+            if len(errors) < 65536:
+                errors.extend(chunk)
 
     reader = threading.Thread(target=drain_errors, daemon=True)
     reader.start()
+
+    # A blocked pipe read must also be interruptible while FFmpeg is decoding.
+    finished = threading.Event()
+
+    def watch_cancel():
+        while not finished.wait(0.2):
+            if cancel_requested.is_set():
+                proc.kill()
+                return
+
+    watcher = None
+    if cancel_requested is not None:
+        watcher = threading.Thread(target=watch_cancel, daemon=True)
+        watcher.start()
 
     temp_path = None
 
@@ -239,6 +261,9 @@ def decode(source, destination, overwrite=False):
         if magic != MAGIC:
             raise ValueError("Not a Binary Waterfall reversible video")
 
+        if size + FREE_SPACE_RESERVE > shutil.disk_usage(destination.parent).free:
+            raise ValueError("Insufficient free space for the embedded original file")
+
         remaining = size
         digest = hashlib.sha256()
 
@@ -251,6 +276,8 @@ def decode(source, destination, overwrite=False):
             temp_path = Path(output.name)
 
             while remaining:
+                if cancel_requested is not None and cancel_requested.is_set():
+                    raise InterruptedError("Recovery cancelled")
                 chunk = proc.stdout.read(min(CHUNK_SIZE, remaining))
 
                 if not chunk:
@@ -260,9 +287,10 @@ def decode(source, destination, overwrite=False):
                 digest.update(chunk)
                 remaining -= len(chunk)
 
-        # Drain the remaining video padding.
-        while proc.stdout.read(CHUNK_SIZE):
-            pass
+        # Only the last frame may have padding. An extra frame is not part of this file.
+        padding = (-(HEADER_SIZE + size)) % FRAME_SIZE
+        if proc.stdout.read(padding + 1) != bytes(padding):
+            raise ValueError("Invalid padding or excess recovery frames")
 
         returncode = proc.wait()
         reader.join()
@@ -276,13 +304,17 @@ def decode(source, destination, overwrite=False):
         if digest.digest() != expected_hash:
             raise ValueError("SHA-256 verification failed")
 
+        if cancel_requested is not None and cancel_requested.is_set():
+            raise InterruptedError("Recovery cancelled")
+        if not overwrite and destination.exists():
+            raise FileExistsError(destination)
         os.replace(temp_path, destination)
         temp_path = None
 
         print(f"Recovered {size} bytes to {destination}")
         print("SHA-256 verified: exact recovery!")
 
-    except Exception:
+    except BaseException:
         if proc.poll() is None:
             proc.kill()
         proc.wait()
@@ -294,6 +326,9 @@ def decode(source, destination, overwrite=False):
         raise
 
     finally:
+        finished.set()
+        if watcher is not None:
+            watcher.join()
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None and not stream.closed:
                 stream.close()

@@ -1,5 +1,7 @@
 """Background worker for reversible video operations."""
 
+import threading
+
 from PyQt5.QtCore import QThread, pyqtSignal
 from . import reversible_video
 
@@ -14,6 +16,7 @@ class ReversibleWorker(QThread):
         self.source = source
         self.destination = destination
         self.overwrite = overwrite
+        self.cancel_requested = threading.Event()
 
     def run(self):
         try:
@@ -29,6 +32,7 @@ class ReversibleWorker(QThread):
                     self.source,
                     self.destination,
                     overwrite=self.overwrite,
+                    cancel_requested=self.cancel_requested,
                 )
                 self.succeeded.emit(
                     "Original file recovered and SHA-256 verified!"
@@ -36,4 +40,5 @@ class ReversibleWorker(QThread):
             else:
                 raise ValueError("Unknown operation")
         except Exception as error:
-            self.failed.emit(str(error))
+            if not self.cancel_requested.is_set():
+                self.failed.emit(str(error))

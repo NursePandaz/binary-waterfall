@@ -405,6 +405,29 @@ class MyQMainWindow(QMainWindow):
         else:
             self.file_savename = name
 
+    def prepare_audio(self, operation, **settings):
+        progress = QProgressDialog("Preparing audio preview…", "Cancel", 0, 100, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setAutoReset(False)
+
+        def update(completed, total):
+            progress.setValue(completed * 100 // total)
+            if progress.wasCanceled():
+                raise InterruptedError("Preview cancelled")
+
+        try:
+            operation(progress=update, **settings)
+            return True
+        except InterruptedError:
+            self.close_file_clicked()
+        except (OSError, ValueError) as error:
+            self.close_file_clicked()
+            QMessageBox.warning(self, "Cannot prepare preview", str(error))
+        finally:
+            progress.close()
+            progress.deleteLater()
+        return False
+
     def open_file_clicked(self):
         self.pause_player()
 
@@ -416,7 +439,8 @@ class MyQMainWindow(QMainWindow):
         )
 
         if filename != "":
-            self.player.open_file(filename=filename)
+            if not self.prepare_audio(self.player.open_file, filename=filename):
+                return
 
             file_path, file_title = os.path.split(filename)
             file_savename, file_ext = os.path.splitext(file_title)
@@ -476,6 +500,13 @@ class MyQMainWindow(QMainWindow):
 
         self.file_menu_recover.setEnabled(False)
 
+        if action == "decode":
+            progress = QProgressDialog("Recovering original file...", "Cancel", 0, 0, self)
+            progress.setWindowModality(Qt.WindowModal)
+            progress.canceled.connect(worker.cancel_requested.set)
+            worker.finished.connect(progress.deleteLater)
+            progress.show()
+
         worker.succeeded.connect(
             lambda message: QMessageBox.information(
                 self, "Reversible Video", message
@@ -528,13 +559,7 @@ class MyQMainWindow(QMainWindow):
 
         if result:
             audio_settings = popup.get_audio_settings()
-            self.player.set_audio_settings(
-                num_channels=audio_settings["num_channels"],
-                sample_bytes=audio_settings["sample_bytes"],
-                sample_rate=audio_settings["sample_rate"],
-                volume=audio_settings["volume"],
-                byte_order=audio_settings["byte_order"]
-            )
+            self.prepare_audio(self.player.set_audio_settings, **audio_settings)
 
             self.update_seekbar()
 
@@ -785,11 +810,8 @@ class MyQMainWindow(QMainWindow):
                 ".mkv" if settings["include_recovery"] else ".mp4"
             )
 
-            default_filter = (
-                "MKV Video (*.mkv)"
-                if settings["include_recovery"]
-                else "MP4 (*.mp4)"
-            )
+            mkv_filter = "MKV Reversible (*.mkv)" if settings["include_recovery"] else "MKV Video (*.mkv)"
+            default_filter = mkv_filter if settings["include_recovery"] else "MP4 (*.mp4)"
 
             filename, filetype = QFileDialog.getSaveFileName(
                 self,
@@ -797,7 +819,7 @@ class MyQMainWindow(QMainWindow):
                 os.path.join(self.last_save_location, f"{self.file_savename}{default_ext}"),
                 f"MP4 (*{constants.VideoFormatCode.MP4.value});;"
                 f"AVI (*{constants.VideoFormatCode.AVI.value})"
-                ";;MKV Reversible (*.mkv)",
+                f";;{mkv_filter}",
                 initialFilter=default_filter,
                 options=QFileDialog.DontUseNativeDialog
             )
