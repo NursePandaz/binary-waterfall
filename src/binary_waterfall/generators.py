@@ -4,7 +4,8 @@ import tempfile
 import math
 import wave
 from PIL import Image, ImageOps
-import pydub
+from pydub import AudioSegment
+from pydub.utils import audioop, ratio_to_db
 from PyQt5.QtGui import QImage
 
 from . import constants, helpers
@@ -289,7 +290,8 @@ class BinaryWaterfall:
                            num_channels,
                            sample_bytes,
                            sample_rate,
-                           volume
+                           volume,
+                           progress=None
                            ):
         if num_channels not in [1, 2]:
             raise ValueError("Invalid number of audio channels, must be either 1 or 2")
@@ -309,7 +311,7 @@ class BinaryWaterfall:
         self.volume = volume
 
         # Re-compute audio file
-        self.compute_audio()
+        self.compute_audio(progress)
 
     def delete_audio(self):
         if self.audio_filename is None:
@@ -321,45 +323,70 @@ class BinaryWaterfall:
             pass
 
     def get_audio_length(self):
-        audio_length = pydub.AudioSegment.from_file(self.audio_filename).duration_seconds
+        with wave.open(self.audio_filename, "rb") as audio:
+            audio_length = audio.getnframes() / audio.getframerate()
         audio_length_ms = math.ceil(audio_length * 1000)
 
         return audio_length_ms
 
-    def compute_audio(self):
+    def compute_audio(self, progress=None):
         if self.filename is None:
-            # If there is no file set, reset the vars
             self.audio_length_ms = None
             return
 
-        # Delete current file if it exists
-        self.delete_audio()
+        frame_size = self.num_channels * self.sample_bytes
+        size = os.fstat(self.file.fileno()).st_size
+        if size < frame_size:
+            raise ValueError("Input is too short for one audio frame")
+        # Keep raw trailing bytes at unity gain. Attenuation processes complete frames.
+        data_size = size if self.volume == 100 else size - size % frame_size
+        # Pydub represents scaled 24-bit PCM as 32-bit samples.
+        out_width = 4 if self.sample_bytes == 3 and self.volume != 100 else self.sample_bytes
+        output_size = data_size * out_width // self.sample_bytes
+        if output_size > 0xffffffff - 36:
+            raise ValueError("Input exceeds the WAV format's 4 GiB limit")
+        # Leave headroom for filesystem metadata and other applications.
+        if shutil.disk_usage(self.temp_dir).free < output_size + 44 + 64 * 1024 * 1024:
+            raise OSError("Insufficient temporary storage for the audio preview")
 
-        # Compute the new file (full volume)
-        with wave.open(self.audio_filename, "wb") as f:
-            f.setnchannels(self.num_channels)
-            f.setsampwidth(self.sample_bytes)
-            f.setframerate(self.sample_rate)
-            self.file.seek(0)
-            for chunk in iter(lambda: self.file.read(4096), b""):
-                f.writeframesraw(chunk)
-
-        if self.volume != 100:
-            # Reduce the audio volume
-            factor = self.volume / 100
-            audio = pydub.AudioSegment.from_file(file=self.audio_filename, format="wav")
-            audio += pydub.audio_segment.ratio_to_db(factor)
-            temp_filename = self.audio_filename + ".temp"
-            audio.export(temp_filename, format="wav")
-            self.delete_audio()
-            shutil.move(temp_filename, self.audio_filename)
-
-        # Get audio length
+        self.file.seek(0)
+        block_size = frame_size * 32768
+        with tempfile.TemporaryDirectory(dir=self.temp_dir) as staging:
+            staged_audio = os.path.join(staging, "audio.wav")
+            with wave.open(staged_audio, "wb") as audio:
+                audio.setnchannels(self.num_channels)
+                audio.setsampwidth(out_width)
+                audio.setframerate(self.sample_rate)
+                remaining = data_size
+                while remaining:
+                    chunk = self.file.read(min(remaining, block_size))
+                    if not chunk or (self.volume != 100 and len(chunk) % frame_size):
+                        raise OSError("Input changed while preparing the audio preview")
+                    remaining -= len(chunk)
+                    if self.volume != 100:
+                        # WAV uses unsigned 8-bit PCM. Scale signed samples in bounded blocks.
+                        if self.sample_bytes == 1:
+                            chunk = audioop.bias(chunk, 1, -128)
+                        segment = AudioSegment(chunk, sample_width=self.sample_bytes,
+                                               channels=self.num_channels, frame_rate=self.sample_rate)
+                        chunk = segment.apply_gain(ratio_to_db(self.volume / 100)).raw_data
+                        if self.sample_bytes == 1:
+                            chunk = audioop.bias(chunk, 1, 128)
+                    audio.writeframesraw(chunk)
+                    if progress is not None:
+                        progress(data_size - remaining, data_size)
+            os.replace(staged_audio, self.audio_filename)
+        self.total_bytes = size
         self.audio_length_ms = self.get_audio_length()
 
-    def change_filename(self, new_filename):
-        self.set_filename(new_filename)
-        self.compute_audio()
+    def change_filename(self, new_filename, progress=None):
+        try:
+            self.set_filename(new_filename)
+            self.compute_audio(progress)
+        except (OSError, ValueError):
+            self.set_filename(None)
+            self.audio_length_ms = None
+            raise
 
     def get_file_bytes(self, address, count):
         self.file.seek(address)
@@ -506,7 +533,7 @@ class BinaryWaterfall:
     def cleanup(self):
         self.close_file()
         self.delete_audio()
-        shutil.rmtree(self.temp_dir)
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
 
 # Watermarker class
