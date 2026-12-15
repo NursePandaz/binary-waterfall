@@ -386,6 +386,29 @@ class MyQMainWindow(QMainWindow):
         else:
             self.file_savename = name
 
+    def prepare_audio(self, operation, **settings):
+        progress = QProgressDialog("Preparing audio preview…", "Cancel", 0, 100, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setAutoReset(False)
+
+        def update(completed, total):
+            progress.setValue(completed * 100 // total)
+            if progress.wasCanceled():
+                raise InterruptedError("Preview cancelled")
+
+        try:
+            operation(progress=update, **settings)
+            return True
+        except InterruptedError:
+            self.close_file_clicked()
+        except (OSError, ValueError) as error:
+            self.close_file_clicked()
+            QMessageBox.warning(self, "Cannot prepare preview", str(error))
+        finally:
+            progress.close()
+            progress.deleteLater()
+        return False
+
     def open_file_clicked(self):
         self.pause_player()
 
@@ -397,7 +420,8 @@ class MyQMainWindow(QMainWindow):
         )
 
         if filename != "":
-            self.player.open_file(filename=filename)
+            if not self.prepare_audio(self.player.open_file, filename=filename):
+                return
 
             file_path, file_title = os.path.split(filename)
             file_savename, file_ext = os.path.splitext(file_title)
@@ -437,12 +461,7 @@ class MyQMainWindow(QMainWindow):
 
         if result:
             audio_settings = popup.get_audio_settings()
-            self.player.set_audio_settings(
-                num_channels=audio_settings["num_channels"],
-                sample_bytes=audio_settings["sample_bytes"],
-                sample_rate=audio_settings["sample_rate"],
-                volume=audio_settings["volume"]
-            )
+            self.prepare_audio(self.player.set_audio_settings, **audio_settings)
 
             self.update_seekbar()
 
